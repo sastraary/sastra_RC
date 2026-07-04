@@ -1,0 +1,2063 @@
+import * as ScreenOrientation from "expo-screen-orientation";
+import { getApps, initializeApp } from "firebase/app";
+import {
+  query as databaseQuery,
+  get,
+  getDatabase,
+  orderByChild,
+  push,
+  ref,
+  remove,
+  serverTimestamp,
+  set,
+} from "firebase/database";
+import { Client, Message } from "paho-mqtt";
+import React, { useEffect, useRef, useState } from "react";
+import { Alert, AppState, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import MapView, { Polyline as MapPolyline, Marker, PROVIDER_GOOGLE, Region } from "react-native-maps";
+import { SafeAreaView } from "react-native-safe-area-context";
+// ==========================================================
+// THEME - RACING
+// ==========================================================
+const THEME = {
+  bgPage: "#0F172A",
+  bgPanel: "#1E293B",
+  bgPanelAlt: "#111827",
+  accent: "#F97316",
+  accentPressed: "#EA580C",
+  success: "#22C55E",
+  successPressed: "#16A34A",
+  danger: "#EF4444",
+  dangerPressed: "#DC2626",
+  neutral: "#475569",
+  border: "#334155",
+  textPrimary: "#F8FAFC",
+  textSecondary: "#94A3B8",
+  textMuted: "#64748B",
+};
+// ==========================================================
+// MQTT
+// ==========================================================
+const MQTT_HOST = "broker.emqx.io";
+const MQTT_PORT = 8083;
+const MQTT_PATH = "/mqtt";
+
+const TOPIC_CONTROL = "sastra/fortuner-rc/control";
+const TOPIC_STATUS = "sastra/fortuner-rc/status";
+const TOPIC_TELEMETRY = "sastra/fortuner-rc/telemetry";
+
+const HISTORY_SAMPLE_INTERVAL = 30000;
+const HISTORY_LIMIT = 30;
+
+// ==========================================================
+// FIREBASE
+// Isi dari Firebase Console > Project settings > Web app.
+// ==========================================================
+const firebaseConfig = {
+  apiKey: "AIzaSyAiSJcwiND43ASxI9j0zKsvX0Ud4h8VT-w",
+  authDomain: "job5-b0222.firebaseapp.com",
+  databaseURL: "https://job5-b0222-default-rtdb.firebaseio.com",
+  projectId: "job5-b0222",
+  storageBucket: "job5-b0222.firebasestorage.app",
+  messagingSenderId: "788022829193",
+  appId: "1:788022829193:web:4f6411158ebc9b93c22658",
+  measurementId: "G-RH98X0VFHC",
+};
+
+const firebaseApp =
+  getApps().length === 0
+    ? initializeApp(firebaseConfig)
+    : getApps()[0];
+
+const database = getDatabase(firebaseApp);
+const FIREBASE_DEVICE_ID = "fortuner-rc-01";
+const TELEMETRY_PATH = `rc_devices/${FIREBASE_DEVICE_ID}/telemetry`;
+const LATEST_PATH = `rc_devices/${FIREBASE_DEVICE_ID}/latest`;
+
+// ==========================================================
+// DEFAULT MAP CENTER - POLITEKNIK NEGERI BALI
+// Dipakai sementara jika GPS belum mendapat fix.
+// ==========================================================
+const DEFAULT_LOCATION = {
+  latitude: -8.7991974,
+  longitude: 115.1618184,
+};
+
+const DEFAULT_REGION: Region = {
+  ...DEFAULT_LOCATION,
+  latitudeDelta: 0.004,
+  longitudeDelta: 0.004,
+};
+
+// ==========================================================
+// TYPE
+// ==========================================================
+type ControlButtonProps = {
+  label: string;
+  onPress?: () => void;
+  onPressIn?: () => void;
+  onPressOut?: () => void;
+  danger?: boolean;
+  small?: boolean;
+  fill?: boolean; // Tambahkan baris ini
+};
+
+type TelemetryData = {
+  temperature: number | null;
+  humidity: number | null;
+  gpsValid: boolean;
+  satellites: number;
+  latitude: number;
+  longitude: number;
+  locationSource: string;
+  lineFollowerOn: boolean;
+  cameraState: string;
+  carState: string;
+};
+
+type LocationHistoryPoint = {
+  label: string;
+  latitude: number;
+  longitude: number;
+  temperature: number | null;
+  humidity: number | null;
+  capturedAtMs: number;
+  dateKey: string;
+};
+
+type FirebaseTelemetryRecord = {
+  localTime: string;
+  capturedAtMs: number;
+  dateKey: string;
+  temperature: number | null;
+  humidity: number | null;
+  latitude: number;
+  longitude: number;
+};
+
+
+export default function App() {
+  const clientRef = useRef<Client | null>(null);
+  const mapRef = useRef<MapView | null>(null);
+  const historyMapRef = useRef<MapView | null>(null);
+  const mapRegionRef = useRef<Region>(DEFAULT_REGION);
+  const lastHistorySampleRef = useRef(0);
+
+  // S = stop, F = maju, B = mundur
+  const driveRef = useRef<"S" | "F" | "B">("S");
+
+  // C = center, L = kiri, R = kanan
+  const steerRef = useRef<"C" | "L" | "R">("C");
+
+  const [connected, setConnected] = useState(false);
+  const [lastStatus, setLastStatus] = useState("-");
+  const [lineFollowerOn, setLineFollowerOn] = useState(false);
+
+  const [temperature, setTemperature] = useState<number | null>(null);
+  const [humidity, setHumidity] = useState<number | null>(null);
+  const [latitude, setLatitude] = useState(DEFAULT_LOCATION.latitude);
+  const [longitude, setLongitude] = useState(DEFAULT_LOCATION.longitude);
+  const [gpsValid, setGpsValid] = useState(false);
+  const [satellites, setSatellites] = useState(0);
+  const [locationSource, setLocationSource] = useState("DEFAULT_PNB");
+  const [cameraState, setCameraState] = useState("NORMAL");
+  const [carState, setCarState] = useState("STANDBY");
+  const [lastTelemetry, setLastTelemetry] = useState("-");
+  const [firebaseSaveStatus, setFirebaseSaveStatus] =
+    useState("Firebase: -");
+  const [currentScreen, setCurrentScreen] =
+    useState<"main" | "history" | "datePicker">("main");
+  const [firebaseHistory, setFirebaseHistory] =
+    useState<LocationHistoryPoint[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [selectedHistoryDate, setSelectedHistoryDate] =
+    useState<string>("ALL");
+  const [locationHistory, setLocationHistory] =
+    useState<LocationHistoryPoint[]>([]);
+
+  const markerCoordinate = {
+    latitude,
+    longitude,
+  };
+
+  // ========================================================
+  // LANDSCAPE KIRI
+  // ========================================================
+  useEffect(() => {
+const lockOrientation = async () => {
+  try {
+    await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE);
+  } catch (error) {
+    console.log("Gagal mengunci orientasi:", error);
+  }
+};
+
+    lockOrientation();
+
+    // Re-lock jika orientasi kedeteksi berubah (misal habis Alert/modal)
+    const orientationSub = ScreenOrientation.addOrientationChangeListener(
+      (event) => {
+        const o = event.orientationInfo.orientation;
+        const isPortrait =
+          o === ScreenOrientation.Orientation.PORTRAIT_UP ||
+          o === ScreenOrientation.Orientation.PORTRAIT_DOWN;
+        if (isPortrait) {
+          lockOrientation();
+        }
+      }
+    );
+
+    // Re-lock setiap app balik ke foreground (habis Alert, dev menu, dll)
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        lockOrientation();
+      }
+    });
+
+    return () => {
+      ScreenOrientation.removeOrientationChangeListener(orientationSub);
+      appStateSub.remove();
+      void ScreenOrientation.unlockAsync();
+    };
+  }, []);
+
+  // ========================================================
+  // MQTT CONNECTION
+  // ========================================================
+  useEffect(() => {
+    const clientId =
+      "expo_rc_map_" + Math.random().toString(16).slice(2, 10);
+
+    const client = new Client(
+      MQTT_HOST,
+      MQTT_PORT,
+      MQTT_PATH,
+      clientId
+    );
+
+    clientRef.current = client;
+
+    client.onConnectionLost = (responseObject: any) => {
+      setConnected(false);
+      console.log(
+        "MQTT connection lost:",
+        responseObject?.errorMessage
+      );
+    };
+
+    client.onMessageArrived = (message: Message) => {
+      const topic = message.destinationName;
+      const payload = message.payloadString;
+
+      if (topic === TOPIC_TELEMETRY) {
+        handleTelemetry(payload);
+        return;
+      }
+
+      if (topic !== TOPIC_STATUS) return;
+
+      const status = payload.trim();
+      setLastStatus(status);
+
+      if (status === "LF_ON") {
+        setLineFollowerOn(true);
+      } else if (status === "LF_OFF") {
+        setLineFollowerOn(false);
+      }
+    };
+
+    client.connect({
+      useSSL: false,
+      timeout: 8,
+      reconnect: true,
+
+      onSuccess: () => {
+        setConnected(true);
+        console.log("MQTT connected");
+        client.subscribe(TOPIC_STATUS);
+        client.subscribe(TOPIC_TELEMETRY);
+      },
+
+      onFailure: (error: any) => {
+        setConnected(false);
+        console.log(
+          "MQTT connection failed:",
+          error?.errorMessage
+        );
+      },
+    });
+
+    return () => {
+      if (client.isConnected()) {
+        client.disconnect();
+      }
+    };
+  }, []);
+
+  // ========================================================
+  // FORMAT TANGGAL HISTORY
+  // dateKey dipakai untuk filter dan hapus history per hari.
+  // Format: YYYY-MM-DD
+  // ========================================================
+  const pad2 = (value: number) => String(value).padStart(2, "0");
+
+  const getDateKeyFromMs = (ms: number) => {
+    const date = new Date(ms);
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(
+      date.getDate()
+    )}`;
+  };
+
+  const formatDateLabel = (dateKey: string) => {
+    if (dateKey === "ALL") return "Semua";
+
+    const [year, month, day] = dateKey.split("-");
+    if (!year || !month || !day) return dateKey;
+
+    return `${day}/${month}/${year}`;
+  };
+
+  // ========================================================
+  // SIMPAN TELEMETRY KE FIREBASE REALTIME DATABASE
+  // Data disimpan hanya saat GPS valid, setiap 30 detik.
+  // Path:
+  // rc_devices/fortuner-rc-01/latest
+  // rc_devices/fortuner-rc-01/telemetry/{auto_id}
+  // ========================================================
+  const saveTelemetryToFirebase = async (
+    record: FirebaseTelemetryRecord
+  ) => {
+    try {
+      const dataToSave = {
+        timestamp: serverTimestamp(),
+        localTime: record.localTime,
+        capturedAtMs: record.capturedAtMs,
+        dateKey: record.dateKey,
+        latitude: record.latitude,
+        longitude: record.longitude,
+        temperature: record.temperature,
+        humidity: record.humidity,
+      };
+
+      await set(ref(database, LATEST_PATH), dataToSave);
+      await push(ref(database, TELEMETRY_PATH), dataToSave);
+
+      setFirebaseSaveStatus(`Firebase: tersimpan ${record.localTime}`);
+      console.log("Realtime Database saved:", dataToSave);
+    } catch (error) {
+      console.log("Gagal menyimpan Realtime Database:", error);
+      setFirebaseSaveStatus("Firebase: gagal simpan");
+    }
+  };
+
+  const loadFirebaseHistory = async () => {
+    try {
+      setHistoryLoading(true);
+
+      const snapshot = await get(
+        databaseQuery(
+          ref(database, TELEMETRY_PATH),
+          orderByChild("capturedAtMs")
+        )
+      );
+
+      const points: LocationHistoryPoint[] = [];
+
+      if (snapshot.exists()) {
+        snapshot.forEach((childSnapshot) => {
+          const data = childSnapshot.val();
+
+          if (
+            !data ||
+            typeof data.latitude !== "number" ||
+            typeof data.longitude !== "number"
+          ) {
+            return;
+          }
+
+          const capturedAtMs =
+            typeof data.capturedAtMs === "number"
+              ? data.capturedAtMs
+              : 0;
+
+          points.push({
+            label:
+              typeof data.localTime === "string"
+                ? data.localTime
+                : "-",
+            capturedAtMs,
+            dateKey:
+              typeof data.dateKey === "string"
+                ? data.dateKey
+                : getDateKeyFromMs(capturedAtMs),
+            latitude: data.latitude,
+            longitude: data.longitude,
+            temperature:
+              typeof data.temperature === "number"
+                ? data.temperature
+                : null,
+            humidity:
+              typeof data.humidity === "number"
+                ? data.humidity
+                : null,
+          });
+        });
+      }
+
+      points.sort((a, b) => a.capturedAtMs - b.capturedAtMs);
+      setFirebaseHistory(points);
+
+      const availableDates = new Set(points.map((point) => point.dateKey));
+      if (
+        selectedHistoryDate !== "ALL" &&
+        !availableDates.has(selectedHistoryDate)
+      ) {
+        setSelectedHistoryDate("ALL");
+      }
+    } catch (error) {
+      console.log("Gagal membaca history Realtime Database:", error);
+      Alert.alert(
+        "Gagal membaca history",
+        "Periksa koneksi internet dan rules Realtime Database."
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const openHistoryScreen = () => {
+    setCurrentScreen("history");
+    void loadFirebaseHistory();
+  };
+
+  const confirmDeleteSelectedDate = () => {
+    if (selectedHistoryDate === "ALL") {
+      Alert.alert(
+        "Pilih tanggal dulu",
+        "Silakan pilih tanggal history yang ingin dihapus. Tombol ini tidak menghapus semua data saat filter masih SEMUA."
+      );
+      return;
+    }
+
+    Alert.alert(
+      "Hapus history tanggal ini?",
+      `Semua titik perjalanan tanggal ${formatDateLabel(
+        selectedHistoryDate
+      )} akan dihapus dari Realtime Database.`,
+      [
+        {
+          text: "Batal",
+          style: "cancel",
+        },
+        {
+          text: "Hapus",
+          style: "destructive",
+          onPress: () => deleteFirebaseHistoryByDate(selectedHistoryDate),
+        },
+      ]
+    );
+  };
+
+  const deleteFirebaseHistoryByDate = async (targetDateKey: string) => {
+    try {
+      setHistoryLoading(true);
+
+      const snapshot = await get(ref(database, TELEMETRY_PATH));
+      const deletePromises: Promise<void>[] = [];
+
+      if (snapshot.exists()) {
+        snapshot.forEach((childSnapshot) => {
+          const data = childSnapshot.val();
+          const childKey = childSnapshot.key;
+
+          if (!childKey || !data) return;
+
+          const capturedAtMs =
+            typeof data.capturedAtMs === "number"
+              ? data.capturedAtMs
+              : 0;
+
+          const pointDateKey =
+            typeof data.dateKey === "string"
+              ? data.dateKey
+              : getDateKeyFromMs(capturedAtMs);
+
+          if (pointDateKey === targetDateKey) {
+            deletePromises.push(
+              remove(ref(database, `${TELEMETRY_PATH}/${childKey}`))
+            );
+          }
+        });
+      }
+
+      await Promise.all(deletePromises);
+
+      setLocationHistory((previousHistory) =>
+        previousHistory.filter(
+          (point) => point.dateKey !== targetDateKey
+        )
+      );
+
+      setFirebaseSaveStatus(
+        `Firebase: history ${formatDateLabel(targetDateKey)} dihapus`
+      );
+      setSelectedHistoryDate("ALL");
+      await loadFirebaseHistory();
+    } catch (error) {
+      console.log("Gagal menghapus history tanggal tertentu:", error);
+      Alert.alert(
+        "Gagal menghapus history",
+        "Periksa koneksi internet dan rules Realtime Database."
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  // ========================================================
+  // HANDLE TELEMETRY
+  // ========================================================
+  const handleTelemetry = (payload: string) => {
+    try {
+      const data: TelemetryData = JSON.parse(payload);
+
+      const nextLatitude =
+        typeof data.latitude === "number"
+          ? data.latitude
+          : DEFAULT_LOCATION.latitude;
+
+      const nextLongitude =
+        typeof data.longitude === "number"
+          ? data.longitude
+          : DEFAULT_LOCATION.longitude;
+
+      const nextGpsValid = data.gpsValid === true;
+
+      const nextTemperature =
+        typeof data.temperature === "number"
+          ? data.temperature
+          : null;
+
+      const nextHumidity =
+        typeof data.humidity === "number"
+          ? data.humidity
+          : null;
+
+      const now = new Date();
+      const nowMs = now.getTime();
+      const timeLabel = now.toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+
+      setTemperature(nextTemperature);
+      setHumidity(nextHumidity);
+      setLatitude(nextLatitude);
+      setLongitude(nextLongitude);
+      setGpsValid(nextGpsValid);
+      setSatellites(
+        typeof data.satellites === "number"
+          ? data.satellites
+          : 0
+      );
+      setLocationSource(
+        typeof data.locationSource === "string"
+          ? data.locationSource
+          : "DEFAULT_PNB"
+      );
+      setLineFollowerOn(data.lineFollowerOn === true);
+      setCameraState(
+        typeof data.cameraState === "string"
+          ? data.cameraState
+          : "NORMAL"
+      );
+      setCarState(
+        typeof data.carState === "string"
+          ? data.carState
+          : "STANDBY"
+      );
+      setLastTelemetry(timeLabel);
+
+      if (
+        nowMs - lastHistorySampleRef.current >=
+        HISTORY_SAMPLE_INTERVAL &&
+        nextGpsValid
+      ) {
+        lastHistorySampleRef.current = nowMs;
+
+        const telemetryRecord: FirebaseTelemetryRecord = {
+          localTime: timeLabel,
+          capturedAtMs: nowMs,
+          dateKey: getDateKeyFromMs(nowMs),
+          temperature: nextTemperature,
+          humidity: nextHumidity,
+          latitude: nextLatitude,
+          longitude: nextLongitude,
+        };
+
+        void saveTelemetryToFirebase(telemetryRecord);
+
+        setLocationHistory((previousHistory) => {
+          const nextHistory = [
+            ...previousHistory,
+            {
+              label: timeLabel,
+              capturedAtMs: nowMs,
+              dateKey: getDateKeyFromMs(nowMs),
+              latitude: nextLatitude,
+              longitude: nextLongitude,
+              temperature: nextTemperature,
+              humidity: nextHumidity,
+            },
+          ];
+
+          return nextHistory.slice(-HISTORY_LIMIT);
+        });
+      }
+
+      // Jangan auto-geser maps ke GPS terbaru.
+      // Marker tetap update, tetapi user tetap bebas melihat track lama.
+    } catch (error) {
+      console.log("Telemetry JSON tidak valid:", error);
+    }
+  };
+
+  // ========================================================
+  // MAP REGION
+  // ========================================================
+  const handleRegionChangeComplete = (region: Region) => {
+    mapRegionRef.current = region;
+  };
+
+  // ========================================================
+  // KIRIM MQTT
+  // ========================================================
+  const sendCommand = (command: string): boolean => {
+    const client = clientRef.current;
+
+    if (!client || !connected || !client.isConnected()) {
+      Alert.alert(
+        "MQTT belum terhubung",
+        "Periksa koneksi internet dan broker MQTT."
+      );
+      return false;
+    }
+
+    const message = new Message(command);
+    message.destinationName = TOPIC_CONTROL;
+    message.qos = 0;
+    message.retained = false;
+
+    client.send(message);
+    console.log("SEND:", command);
+
+    return true;
+  };
+
+  // ========================================================
+  // MANUAL COMMAND
+  // Jika LF aktif, matikan LF sebelum kontrol manual.
+  // ========================================================
+  const sendManualCommand = (command: string) => {
+    if (lineFollowerOn) {
+      sendCommand("LF_OFF");
+      setLineFollowerOn(false);
+    }
+
+    sendCommand(command);
+  };
+
+  // ========================================================
+  // KOMBINASI DRIVE + STEERING
+  // ========================================================
+  const publishCombinedCommand = () => {
+    const drive = driveRef.current;
+    const steer = steerRef.current;
+
+    let command = "S";
+
+    if (drive === "F" && steer === "L") {
+      command = "G";
+    } else if (drive === "F" && steer === "R") {
+      command = "I";
+    } else if (drive === "B" && steer === "L") {
+      command = "H";
+    } else if (drive === "B" && steer === "R") {
+      command = "J";
+    } else if (drive === "F") {
+      command = "F";
+    } else if (drive === "B") {
+      command = "B";
+    } else if (steer === "L") {
+      command = "L";
+    } else if (steer === "R") {
+      command = "R";
+    }
+
+    sendManualCommand(command);
+  };
+
+  const setDrive = (value: "S" | "F" | "B") => {
+    driveRef.current = value;
+    publishCombinedCommand();
+  };
+
+  const setSteering = (value: "C" | "L" | "R") => {
+    steerRef.current = value;
+    publishCombinedCommand();
+  };
+
+  // ========================================================
+  // STOP
+  // ========================================================
+  const stopRobot = () => {
+    driveRef.current = "S";
+    steerRef.current = "C";
+
+    if (lineFollowerOn) {
+      sendCommand("LF_OFF");
+      setLineFollowerOn(false);
+    }
+
+    sendCommand("S");
+  };
+
+  // ========================================================
+  // TOGGLE LINE FOLLOWER
+  // ========================================================
+  const toggleLineFollower = () => {
+    driveRef.current = "S";
+    steerRef.current = "C";
+
+    if (lineFollowerOn) {
+      if (sendCommand("LF_OFF")) {
+        setLineFollowerOn(false);
+      }
+    } else {
+      if (sendCommand("LF_ON")) {
+        setLineFollowerOn(true);
+      }
+    }
+  };
+
+  // ========================================================
+  // RESET WIFI
+  // ========================================================
+  const confirmResetWiFi = () => {
+    Alert.alert(
+      "Reset WiFi ESP32?",
+      "ESP32 akan menghapus WiFi tersimpan dan membuka portal WiFiManager.",
+      [
+        {
+          text: "Batal",
+          style: "cancel",
+        },
+        {
+          text: "Reset",
+          style: "destructive",
+          onPress: () => sendCommand("RESET_WIFI"),
+        },
+      ]
+    );
+  };
+
+  // ========================================================
+  // MAP ZOOM
+  // ========================================================
+  const zoomMap = (direction: "in" | "out") => {
+    const factor = direction === "in" ? 0.55 : 1.8;
+    const currentRegion = mapRegionRef.current;
+    const nextRegion = {
+      ...currentRegion,
+      latitudeDelta: Math.max(
+        0.0008,
+        Math.min(0.08, currentRegion.latitudeDelta * factor)
+      ),
+      longitudeDelta: Math.max(
+        0.0008,
+        Math.min(0.08, currentRegion.longitudeDelta * factor)
+      ),
+    };
+
+    mapRegionRef.current = nextRegion;
+    mapRef.current?.animateToRegion(nextRegion, 300);
+  };
+
+  const focusRobot = () => {
+    const nextRegion = {
+      ...mapRegionRef.current,
+      latitude,
+      longitude,
+    };
+
+    mapRegionRef.current = nextRegion;
+    mapRef.current?.animateToRegion(nextRegion, 300);
+  };
+
+  const openDatePickerScreen = () => {
+    // Buka halaman pilih tanggal terpisah.
+    // Lebih aman untuk iOS Expo Go karena MapView tidak aktif
+    // ketika filter tanggal berubah.
+    if (historyDateKeys.length === 0) {
+      Alert.alert(
+        "Belum ada tanggal",
+        "Belum ada history GPS yang tersimpan di Realtime Database."
+      );
+      return;
+    }
+
+    setCurrentScreen("datePicker");
+  };
+
+  const selectHistoryDateSafely = (dateKey: string) => {
+    setSelectedHistoryDate(dateKey);
+
+    setTimeout(() => {
+      setCurrentScreen("history");
+    }, 120);
+  };
+
+  const formatSensor = (value: number | null, unit: string) => {
+    if (value === null) return "-";
+    return `${value.toFixed(1)} ${unit}`;
+  };
+
+  const historyDateKeys = Array.from(
+    new Set(firebaseHistory.map((point) => point.dateKey))
+  ).sort((a, b) => b.localeCompare(a));
+
+  const filteredFirebaseHistory =
+    selectedHistoryDate === "ALL"
+      ? firebaseHistory
+      : firebaseHistory.filter(
+        (point) => point.dateKey === selectedHistoryDate
+      );
+
+  const selectedDateLabel =
+    selectedHistoryDate === "ALL"
+      ? "Semua tanggal"
+      : formatDateLabel(selectedHistoryDate);
+
+  const MAX_HISTORY_MARKERS = 120;
+  const historyMarkerStep = Math.max(
+    1,
+    Math.ceil(filteredFirebaseHistory.length / MAX_HISTORY_MARKERS)
+  );
+
+  const displayedHistoryMarkers = filteredFirebaseHistory.filter(
+    (_, index) =>
+      index === 0 ||
+      index === filteredFirebaseHistory.length - 1 ||
+      index % historyMarkerStep === 0
+  );
+
+  const historyMapRegion: Region =
+    filteredFirebaseHistory.length > 0
+      ? {
+        latitude:
+          filteredFirebaseHistory[
+            filteredFirebaseHistory.length - 1
+          ].latitude,
+        longitude:
+          filteredFirebaseHistory[
+            filteredFirebaseHistory.length - 1
+          ].longitude,
+        latitudeDelta: 0.35,
+        longitudeDelta: 0.35,
+      }
+      : DEFAULT_REGION;
+
+  if (currentScreen === "datePicker") {
+    return (
+      <SafeAreaView style={styles.fullScreenContainer}>
+        <View style={styles.datePickerScreenHeader}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.backButton,
+              pressed ? styles.buttonPressed : null,
+            ]}
+            onPress={() => setCurrentScreen("history")}
+          >
+            <Text style={styles.backButtonText}>BACK</Text>
+          </Pressable>
+
+          <View style={styles.datePickerScreenTitleBox}>
+            <Text style={styles.historyScreenTitle}>
+              Pilih Tanggal History
+            </Text>
+            <Text style={styles.historyScreenSubtitle}>
+              Pilih tanggal dulu, lalu map akan dibuka kembali.
+            </Text>
+          </View>
+        </View>
+
+        <ScrollView
+          style={styles.datePickerScreenList}
+          contentContainerStyle={styles.datePickerScreenContent}
+          showsVerticalScrollIndicator={false}
+        >
+          <Pressable
+            style={({ pressed }) => [
+              styles.datePickerScreenItem,
+              selectedHistoryDate === "ALL"
+                ? styles.datePickerScreenItemActive
+                : null,
+              pressed ? styles.buttonPressed : null,
+            ]}
+            onPress={() => selectHistoryDateSafely("ALL")}
+          >
+            <Text
+              style={[
+                styles.datePickerScreenItemText,
+                selectedHistoryDate === "ALL"
+                  ? styles.datePickerScreenItemTextActive
+                  : null,
+              ]}
+            >
+              Semua tanggal
+            </Text>
+            <Text
+              style={[
+                styles.datePickerScreenItemMeta,
+                selectedHistoryDate === "ALL"
+                  ? styles.datePickerScreenItemTextActive
+                  : null,
+              ]}
+            >
+              {firebaseHistory.length} titik
+            </Text>
+          </Pressable>
+
+          {historyDateKeys.map((dateKey) => {
+            const count = firebaseHistory.filter(
+              (point) => point.dateKey === dateKey
+            ).length;
+
+            return (
+              <Pressable
+                key={dateKey}
+                style={({ pressed }) => [
+                  styles.datePickerScreenItem,
+                  selectedHistoryDate === dateKey
+                    ? styles.datePickerScreenItemActive
+                    : null,
+                  pressed ? styles.buttonPressed : null,
+                ]}
+                onPress={() => selectHistoryDateSafely(dateKey)}
+              >
+                <Text
+                  style={[
+                    styles.datePickerScreenItemText,
+                    selectedHistoryDate === dateKey
+                      ? styles.datePickerScreenItemTextActive
+                      : null,
+                  ]}
+                >
+                  {formatDateLabel(dateKey)}
+                </Text>
+                <Text
+                  style={[
+                    styles.datePickerScreenItemMeta,
+                    selectedHistoryDate === dateKey
+                      ? styles.datePickerScreenItemTextActive
+                      : null,
+                  ]}
+                >
+                  {count} titik
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  if (currentScreen === "history") {
+    return (
+      <SafeAreaView style={styles.fullScreenContainer}>
+        <View style={styles.historyHeaderBar}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.backButton,
+              pressed ? styles.buttonPressed : null,
+            ]}
+            onPress={() => setCurrentScreen("main")}
+          >
+            <Text style={styles.backButtonText}>BACK</Text>
+          </Pressable>
+
+          <View style={styles.headerFilterGroup}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.headerFilterButton,
+                selectedHistoryDate === "ALL"
+                  ? styles.headerFilterButtonActive
+                  : null,
+                pressed ? styles.buttonPressed : null,
+              ]}
+              onPress={() => setSelectedHistoryDate("ALL")}
+            >
+              <Text
+                style={[
+                  styles.headerFilterText,
+                  selectedHistoryDate === "ALL"
+                    ? styles.headerFilterTextActive
+                    : null,
+                ]}
+              >
+                SEMUA
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.headerDateButton,
+                selectedHistoryDate !== "ALL"
+                  ? styles.headerDateButtonActive
+                  : null,
+                pressed ? styles.buttonPressed : null,
+              ]}
+              onPress={openDatePickerScreen}
+            >
+              <Text
+                style={[
+                  styles.headerDateButtonText,
+                  selectedHistoryDate !== "ALL"
+                    ? styles.headerDateButtonTextActive
+                    : null,
+                ]}
+                numberOfLines={1}
+              >
+                {selectedHistoryDate === "ALL"
+                  ? "PILIH TANGGAL"
+                  : formatDateLabel(selectedHistoryDate)}
+              </Text>
+            </Pressable>
+          </View>
+
+          <View style={styles.historyHeaderCenter}>
+            <Text style={styles.historyScreenTitle}>
+              History Perjalanan RC
+            </Text>
+            <Text style={styles.historyScreenSubtitle}>
+              {filteredFirebaseHistory.length} titik | {selectedDateLabel}
+            </Text>
+          </View>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.deleteButton,
+              selectedHistoryDate === "ALL"
+                ? styles.deleteButtonDisabled
+                : null,
+              pressed ? styles.buttonPressed : null,
+            ]}
+            onPress={confirmDeleteSelectedDate}
+          >
+            <Text style={styles.deleteButtonText}>DELETE DATE</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.fullMapBox}>
+          <MapView
+            ref={historyMapRef}
+            provider={PROVIDER_GOOGLE}
+            style={styles.map}
+            initialRegion={historyMapRegion}
+            showsCompass
+            showsScale
+            mapType="standard"
+          >
+            {filteredFirebaseHistory.length >= 2 && (
+              <MapPolyline
+                coordinates={filteredFirebaseHistory.map((point) => ({
+                  latitude: point.latitude,
+                  longitude: point.longitude,
+                }))}
+                strokeColor="#2563EB"
+                strokeWidth={4}
+              />
+            )}
+
+            {displayedHistoryMarkers.map((point, index) => (
+              <Marker
+                key={`${point.capturedAtMs}-${index}`}
+                coordinate={{
+                  latitude: point.latitude,
+                  longitude: point.longitude,
+                }}
+                anchor={{ x: 0.5, y: 0.5 }}
+                title={`Titik #${index + 1}`}
+                description={`Tanggal ${formatDateLabel(
+                  point.dateKey
+                )} | Waktu ${point.label} | Suhu ${formatSensor(
+                  point.temperature,
+                  "C"
+                )} | Kelembapan ${formatSensor(
+                  point.humidity,
+                  "%"
+                )}`}
+              >
+                <View style={styles.numberedMarker}>
+                  <Text style={styles.numberedMarkerText}>{index + 1}</Text>
+                </View>
+              </Marker>
+            ))}
+          </MapView>
+
+          {historyLoading && (
+            <View style={styles.loadingOverlay}>
+              <Text style={styles.loadingText}>Memuat Realtime Database...</Text>
+            </View>
+          )}
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // ========================================================
+  // UI
+  // ========================================================
+  return (
+    <SafeAreaView style={styles.container}>
+      <View style={styles.layout}>
+        {/* MAP BESAR DI ATAS */}
+        <View style={styles.mapSection}>
+          <MapView
+            ref={mapRef}
+            provider={PROVIDER_GOOGLE}
+            style={styles.map}
+            initialRegion={DEFAULT_REGION}
+            onRegionChangeComplete={handleRegionChangeComplete}
+            showsUserLocation={false}
+            showsCompass
+            showsScale
+            mapType="standard"
+          >
+            {locationHistory.length >= 2 && (
+              <MapPolyline
+                coordinates={locationHistory.map((point) => ({
+                  latitude: point.latitude,
+                  longitude: point.longitude,
+                }))}
+                strokeColor="#2563EB"
+                strokeWidth={4}
+              />
+            )}
+
+            {locationHistory.map((point, index) => (
+              <Marker
+                key={`${point.label}-${index}`}
+                coordinate={{
+                  latitude: point.latitude,
+                  longitude: point.longitude,
+                }}
+                anchor={{ x: 0.5, y: 0.5 }}
+                title={`Titik GPS #${index + 1}`}
+                description={`Waktu ${point.label} | Suhu ${formatSensor(
+                  point.temperature,
+                  "C"
+                )} | Kelembapan ${formatSensor(
+                  point.humidity,
+                  "%"
+                )}`}
+              >
+                <View style={styles.numberedMarker}>
+                  <Text style={styles.numberedMarkerText}>{index + 1}</Text>
+                </View>
+              </Marker>
+            ))}
+
+            <Marker coordinate={markerCoordinate}>
+              <View style={styles.markerBubble}>
+                <Text style={styles.markerTitle}>RC GPS</Text>
+                <Text style={styles.markerText}>
+                  {formatSensor(temperature, "C")}
+                </Text>
+                <Text style={styles.markerText}>
+                  {formatSensor(humidity, "%")}
+                </Text>
+              </View>
+              <View style={styles.markerPin} />
+            </Marker>
+          </MapView>
+
+          <View style={styles.mapTopBar}>
+            <View>
+              <Text style={styles.mapTitle}>
+                GPS {gpsValid ? "AKTIF" : "DEFAULT"} | {satellites} SAT
+              </Text>
+              <Text style={styles.mapSubtitle} numberOfLines={1}>
+                Lat {latitude.toFixed(6)} | Lon {longitude.toFixed(6)}
+              </Text>
+            </View>
+          </View>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.fullMapButton,
+              pressed ? styles.buttonPressed : null,
+            ]}
+            onPress={openHistoryScreen}
+          >
+            <Text style={styles.fullMapButtonText}>FULL MAP</Text>
+          </Pressable>
+
+          <View style={styles.zoomPanel}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.zoomButton,
+                pressed ? styles.buttonPressed : null,
+              ]}
+              onPress={() => zoomMap("in")}
+            >
+              <Text style={styles.zoomText}>+</Text>
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.zoomButton,
+                pressed ? styles.buttonPressed : null,
+              ]}
+              onPress={() => zoomMap("out")}
+            >
+              <Text style={styles.zoomText}>-</Text>
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [
+                styles.focusButton,
+                pressed ? styles.buttonPressed : null,
+              ]}
+              onPress={focusRobot}
+            >
+              <Text style={styles.focusText}>FOCUS</Text>
+            </Pressable>
+          </View>
+
+        </View>
+
+        {/* CONTROL BAR DI BAWAH */}
+        <View style={styles.controlSection}>
+          <View style={styles.steerColumn}>
+            <Text style={[styles.sectionTitle, { textAlign: "center" }]}>STEERING</Text>
+            <View style={styles.steerRow}>
+              <ControlButton
+                label="KIRI"
+                fill
+                onPressIn={() => setSteering("L")}
+                onPressOut={() => setSteering("C")}
+              />
+              <ControlButton
+                label="KANAN"
+                fill
+                onPressIn={() => setSteering("R")}
+                onPressOut={() => setSteering("C")}
+              />
+            </View>
+          </View>
+
+          <View style={styles.middlePanel}>
+            <View style={styles.sensorGrid}>
+              <SensorMiniCard
+                label="SUHU"
+                value={formatSensor(temperature, "C")}
+              />
+              <SensorMiniCard
+                label="KELEMBAPAN"
+                value={formatSensor(humidity, "%")}
+              />
+            </View>
+
+            <View style={styles.modeRow}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.lineFollowerButton,
+                  lineFollowerOn
+                    ? styles.lineFollowerActive
+                    : styles.lineFollowerInactive,
+                  pressed ? styles.buttonPressed : null,
+                ]}
+                onPress={toggleLineFollower}
+              >
+                <Text style={styles.modeButtonTitle}>LINE FOLLOWER</Text>
+                <Text style={styles.modeButtonValue}>
+                  {lineFollowerOn ? "ON" : "OFF"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                style={({ pressed }) => [
+                  styles.resetButton,
+                  pressed ? styles.buttonPressed : null,
+                ]}
+                onPress={confirmResetWiFi}
+              >
+                <Text style={styles.resetText}>RESET WIFI</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.statusCard}>
+              <Text style={styles.statusValue} numberOfLines={1}>
+                MQTT {connected ? "CONNECTED" : "DISCONNECTED"} | {lastStatus}
+              </Text>
+              <Text style={styles.statusMeta} numberOfLines={1}>
+                {carState} | {cameraState} | {locationSource} | {lastTelemetry}
+              </Text>
+              <Text style={styles.statusMeta} numberOfLines={1}>
+                {firebaseSaveStatus}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.driveColumn}>
+            <Text style={styles.sectionTitle}>DRIVE</Text>
+            <ControlButton
+              label="MAJU"
+              small
+              onPressIn={() => setDrive("F")}
+              onPressOut={() => setDrive("S")}
+            />
+            <ControlButton
+              label="STOP"
+              danger
+              small
+              onPress={stopRobot}
+            />
+            <ControlButton
+              label="MUNDUR"
+              small
+              onPressIn={() => setDrive("B")}
+              onPressOut={() => setDrive("S")}
+            />
+          </View>
+        </View>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+// ==========================================================
+// SENSOR MINI CARD
+// ==========================================================
+function SensorMiniCard({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) {
+  return (
+    <View style={styles.sensorMiniCard}>
+      <Text style={styles.sensorMiniLabel}>{label}</Text>
+      <Text style={styles.sensorMiniValue}>{value}</Text>
+    </View>
+  );
+}
+
+// ==========================================================
+// CONTROL BUTTON
+// ==========================================================
+function ControlButton({
+  label,
+  onPress,
+  onPressIn,
+  onPressOut,
+  danger = false,
+  small = false,
+  fill = false, // Tambahkan ini
+}: ControlButtonProps) {
+  return (
+    <Pressable
+      style={({ pressed }) => [
+        styles.controlButton,
+        small ? styles.smallButton : null,
+        danger ? styles.dangerButton : null,
+        fill ? styles.fillButton : null, // Tambahkan baris ini
+        pressed ? styles.buttonPressed : null,
+      ]}
+      onTouchStart={() => {
+        onPressIn?.();
+      }}
+      onTouchEnd={() => {
+        onPressOut?.();
+      }}
+      onTouchCancel={() => {
+        onPressOut?.();
+      }}
+      onPress={() => {
+        onPress?.();
+      }}
+    >
+      <Text style={styles.controlButtonText}>{label}</Text>
+    </Pressable>
+  );
+}
+
+// ==========================================================
+// STYLE
+// ==========================================================
+const styles = StyleSheet.create({
+container: {
+  flex: 1,
+  backgroundColor: "#E5E7EB",
+},
+
+  layout: {
+    flex: 1,
+    flexDirection: "column",
+    padding: 8,
+    gap: 8,
+  },
+
+mapSection: {
+  flex: 1,
+  minHeight: 0,
+  borderRadius: 8,
+  overflow: "hidden",
+  backgroundColor: THEME.bgPanel,
+},
+
+  map: {
+    flex: 1,
+  },
+
+mapTopBar: {
+  position: "absolute",
+  top: 10,
+  left: 10,
+  width: 230,
+  minHeight: 40,
+  borderRadius: 8,
+  backgroundColor: "rgba(15, 23, 42, 0.92)",
+  paddingHorizontal: 9,
+  paddingVertical: 7,
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+},
+
+mapTitle: {
+  color: THEME.textPrimary,
+  fontSize: 11,
+  fontWeight: "900",
+},
+
+mapSubtitle: {
+  color: THEME.textSecondary,
+  fontSize: 9,
+  fontWeight: "700",
+  marginTop: 2,
+},
+
+fullMapButton: {
+  position: "absolute",
+  top: 10,
+  right: 10,
+  height: 36,
+  paddingHorizontal: 12,
+  borderRadius: 8,
+  backgroundColor: THEME.accent,
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+  fullMapButtonText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  gpsBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+
+  gpsBadgeActive: {
+    backgroundColor: "#16A34A",
+  },
+
+  gpsBadgeWaiting: {
+    backgroundColor: "#F97316",
+  },
+
+  gpsBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  zoomPanel: {
+    position: "absolute",
+    right: 10,
+    bottom: 10,
+    alignItems: "center",
+    gap: 6,
+  },
+
+zoomButton: {
+  width: 42,
+  height: 42,
+  borderRadius: 8,
+  backgroundColor: THEME.bgPanel,
+  alignItems: "center",
+  justifyContent: "center",
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+  elevation: 4,
+},
+
+zoomText: {
+  color: THEME.textPrimary,
+  fontSize: 25,
+  fontWeight: "900",
+  lineHeight: 28,
+},
+
+focusButton: {
+  width: 64,
+  height: 34,
+  borderRadius: 8,
+  backgroundColor: THEME.accent,
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+  focusText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  historyDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: "#2563EB",
+    borderWidth: 3,
+    borderColor: "#FFFFFF",
+  },
+
+  markerBubble: {
+    minWidth: 82,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: "#0F172A",
+    alignItems: "center",
+  },
+
+  markerTitle: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  markerText: {
+    color: "#E0F2FE",
+    fontSize: 10,
+    fontWeight: "700",
+    marginTop: 1,
+  },
+
+  markerPin: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: "#EF4444",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    alignSelf: "center",
+    marginTop: 3,
+  },
+
+controlSection: {
+  height: 162,
+  flexDirection: "row",
+  alignItems: "stretch",
+  gap: 8,
+  backgroundColor: THEME.bgPanelAlt,
+  borderRadius: 8,
+  padding: 8,
+},
+
+  headerCard: {
+    width: 130,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    justifyContent: "center",
+  },
+
+  title: {
+    color: "#0F172A",
+    fontSize: 14,
+    fontWeight: "900",
+  },
+
+  connectionStatus: {
+    fontSize: 10,
+    fontWeight: "800",
+    marginTop: 2,
+  },
+
+  connected: {
+    color: "#16A34A",
+  },
+
+  disconnected: {
+    color: "#DC2626",
+  },
+
+  sensorGrid: {
+    height: 46,
+    flexDirection: "row",
+    gap: 7,
+  },
+
+  middlePanel: {
+    flex: 1,
+    gap: 5,
+  },
+
+sensorMiniCard: {
+  flex: 1,
+  backgroundColor: THEME.bgPanel,
+  borderRadius: 8,
+  paddingHorizontal: 8,
+  paddingVertical: 8,
+  justifyContent: "center",
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+},
+
+sensorMiniLabel: {
+  color: THEME.textSecondary,
+  fontSize: 8,
+  fontWeight: "900",
+},
+
+sensorMiniValue: {
+  color: THEME.accent,
+  fontSize: 15,
+  fontWeight: "900",
+  marginTop: 2,
+},
+
+statusCard: {
+  backgroundColor: THEME.bgPanel,
+  borderRadius: 8,
+  paddingHorizontal: 9,
+  paddingVertical: 5,
+  justifyContent: "center",
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+},
+
+  statusLabel: {
+    color: "#64748B",
+    fontSize: 9,
+    fontWeight: "900",
+  },
+
+statusValue: {
+  color: THEME.textPrimary,
+  fontSize: 10,
+  fontWeight: "900",
+},
+
+statusMeta: {
+  color: THEME.textSecondary,
+  fontSize: 9,
+  fontWeight: "700",
+  marginTop: 1,
+},
+
+  modeRow: {
+    height: 42,
+    flexDirection: "row",
+    gap: 6,
+  },
+
+  lineFollowerButton: {
+    flex: 1,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+lineFollowerActive: {
+  backgroundColor: THEME.success,
+},
+
+lineFollowerInactive: {
+  backgroundColor: THEME.neutral,
+},
+
+  modeButtonTitle: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  modeButtonValue: {
+    color: "#FFFFFF",
+    fontSize: 15,
+    fontWeight: "900",
+    marginTop: 1,
+  },
+
+resetButton: {
+  flex: 1,
+  borderRadius: 8,
+  backgroundColor: THEME.dangerPressed,
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+  resetText: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  controlPad: {
+    flex: 1,
+    flexDirection: "row",
+    gap: 7,
+    alignItems: "stretch",
+    minWidth: 200,
+  },
+
+steerColumn: {
+  width: 220,
+  backgroundColor: THEME.bgPanel,
+  borderRadius: 8,
+  padding: 4,
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+},
+  steerRow: {
+    flex: 1, // Mengisi sisa ruang kosong ke bawah
+    flexDirection: "row", // Menjadikan tombol menyamping (kiri-kanan)
+    gap: 4,
+    marginTop: 4,
+  },
+  fillButton: {
+    flex: 1,
+    width: undefined, // Menghilangkan setingan width: 104 bawaan
+    height: "100%",   // Kunci agar tinggi tombol memenuhi ruangan dari atas ke bawah
+    marginVertical: 0,
+  },
+
+driveColumn: {
+  width: 150,
+  alignItems: "center",
+  justifyContent: "center",
+  backgroundColor: THEME.bgPanel,
+  borderRadius: 8,
+  paddingVertical: 5,
+  borderWidth: 0.5,
+  borderColor: THEME.border,
+},
+
+sectionTitle: {
+  color: THEME.textSecondary,
+  fontSize: 9,
+  fontWeight: "900",
+  marginBottom: 3,
+},
+
+controlButton: {
+  width: 104,
+  height: 36,
+  backgroundColor: THEME.accent,
+  borderRadius: 8,
+  marginVertical: 2,
+  alignItems: "center",
+  justifyContent: "center",
+},
+
+  smallButton: {
+    width: 116,
+    height: 34,
+  },
+
+dangerButton: {
+  backgroundColor: THEME.danger,
+},
+
+buttonPressed: {
+  opacity: 0.75,
+  transform: [{ scale: 0.96 }],
+},
+
+controlButtonText: {
+  color: "#0F172A",
+  fontWeight: "900",
+  fontSize: 12,
+},
+
+  fullScreenContainer: {
+    flex: 1,
+    backgroundColor: "#E5E7EB",
+  },
+
+  historyHeaderBar: {
+    height: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: "#F8FAFC",
+  },
+
+  historyHeaderCenter: {
+    flex: 1,
+    alignItems: "center",
+  },
+
+  historyScreenTitle: {
+    color: "#0F172A",
+    fontSize: 14,
+    fontWeight: "900",
+  },
+
+  historyScreenSubtitle: {
+    color: "#64748B",
+    fontSize: 10,
+    fontWeight: "800",
+    marginTop: 2,
+  },
+
+  backButton: {
+    width: 76,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: "#2563EB",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  backButtonText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+
+  headerFilterGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+
+  headerFilterButton: {
+    width: 64,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: "#E5E7EB",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  headerFilterButtonActive: {
+    backgroundColor: "#2563EB",
+  },
+
+  headerFilterText: {
+    color: "#334155",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  headerFilterTextActive: {
+    color: "#FFFFFF",
+  },
+
+  headerDateButton: {
+    width: 116,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#CBD5E1",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 8,
+  },
+
+  headerDateButtonActive: {
+    backgroundColor: "#DBEAFE",
+    borderColor: "#2563EB",
+  },
+
+  headerDateButtonText: {
+    color: "#334155",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  headerDateButtonTextActive: {
+    color: "#1D4ED8",
+  },
+
+  deleteButton: {
+    width: 100,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: "#EF4444",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  deleteButtonText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+
+  deleteButtonDisabled: {
+    backgroundColor: "#94A3B8",
+  },
+
+  historyFilterBar: {
+    height: 46,
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: 1,
+    borderBottomColor: "#E5E7EB",
+    justifyContent: "center",
+  },
+
+  historyFilterContent: {
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+  },
+
+  dateFilterChip: {
+    height: 32,
+    minWidth: 82,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    backgroundColor: "#E5E7EB",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  dateFilterChipActive: {
+    backgroundColor: "#2563EB",
+  },
+
+  dateFilterText: {
+    color: "#334155",
+    fontSize: 10,
+    fontWeight: "900",
+  },
+
+  dateFilterTextActive: {
+    color: "#FFFFFF",
+  },
+
+  datePickerScreenHeader: {
+    height: 58,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: "#F8FAFC",
+  },
+
+  datePickerScreenTitleBox: {
+    flex: 1,
+    alignItems: "center",
+    paddingRight: 84,
+  },
+
+  datePickerScreenList: {
+    flex: 1,
+  },
+
+  datePickerScreenContent: {
+    padding: 12,
+    gap: 9,
+  },
+
+  datePickerScreenItem: {
+    minHeight: 56,
+    borderRadius: 12,
+    backgroundColor: "#FFFFFF",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+  },
+
+  datePickerScreenItemActive: {
+    backgroundColor: "#2563EB",
+    borderColor: "#2563EB",
+  },
+
+  datePickerScreenItemText: {
+    color: "#0F172A",
+    fontSize: 14,
+    fontWeight: "900",
+  },
+
+  datePickerScreenItemMeta: {
+    color: "#64748B",
+    fontSize: 11,
+    fontWeight: "800",
+    marginTop: 3,
+  },
+
+  datePickerScreenItemTextActive: {
+    color: "#FFFFFF",
+  },
+
+  fullMapBox: {
+    flex: 1,
+    margin: 8,
+    borderRadius: 8,
+    overflow: "hidden",
+    backgroundColor: "#FFFFFF",
+  },
+
+  loadingOverlay: {
+    position: "absolute",
+    left: 12,
+    bottom: 12,
+    borderRadius: 8,
+    backgroundColor: "rgba(15, 23, 42, 0.85)",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+
+  loadingText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  numberedMarker: {
+    minWidth: 24,
+    height: 24,
+    paddingHorizontal: 4,
+    borderRadius: 12,
+    backgroundColor: "#2563EB",
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  numberedMarkerText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+});
